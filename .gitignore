@@ -1,0 +1,16 @@
+# Virtual environments & Python caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local data & model artifacts (large / potentially sensitive)
+data/
+models/
+*.onnx
+*.onnx_data
+*.safetensors
+*.bin
+
+# Rust build outputs
+cli/target/
