@@ -14,6 +14,7 @@ from transformers import AutoTokenizer
 
 
 def discover_variants(onnx_dir: Path) -> list[tuple[str, Path]]:
+    """Resolve exported ONNX model variants from `bsh_model_meta.json` or filename patterns."""
     meta = onnx_dir / "bsh_model_meta.json"
     if meta.exists():
         data = json.loads(meta.read_text(encoding="utf-8"))
@@ -38,6 +39,7 @@ def discover_variants(onnx_dir: Path) -> list[tuple[str, Path]]:
 
 
 def load_pooling_mode(onnx_dir: Path) -> str:
+    """Read pooling strategy ('mean' or 'cls') matching the SentenceTransformer config."""
     meta = onnx_dir / "bsh_model_meta.json"
     if meta.exists():
         return json.loads(meta.read_text(encoding="utf-8")).get("pooling_mode", "mean")
@@ -50,6 +52,8 @@ def load_pooling_mode(onnx_dir: Path) -> str:
 
 
 class OnnxEmbedder:
+    """ONNX Runtime CPU embedder mirroring SentenceTransformer pooling and L2 normalization."""
+
     def __init__(self, model_path: Path, tokenizer_dir: Path, pooling_mode: str = "mean", max_length: int = 128):
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 4
@@ -61,6 +65,7 @@ class OnnxEmbedder:
         self.max_length = max_length
 
     def encode(self, texts: list[str], batch_size: int = 64) -> np.ndarray:
+        """Tokenize, run ONNX inference, pool non-padding tokens, and L2-normalize."""
         embs: list[np.ndarray] = []
         for start in range(0, len(texts), batch_size):
             batch = texts[start : start + batch_size]
@@ -81,13 +86,19 @@ class OnnxEmbedder:
                     tti = np.zeros_like(feed["input_ids"], dtype=np.int64)
                 feed["token_type_ids"] = tti.astype(np.int64)
 
+            # Run Transformer forward pass -> `hidden` has shape (Batch, SeqLen, HiddenDim=384)
             hidden = self.session.run(None, feed)[0]  # (B, L, D)
             if self.pooling_mode == "cls":
+                # CLS pooling: take the first special [CLS] token representation at index 0
                 pooled = hidden[:, 0, :]
             else:
+                # Mean pooling: average only real (non-padding) tokens where attention_mask == 1.
+                # Broadcasting mask (B, L, 1) zeroes out [PAD] positions before dividing by token count.
                 mask = feed["attention_mask"][..., None].astype(np.float32)
                 pooled = (hidden * mask).sum(axis=1) / np.clip(mask.sum(axis=1), 1e-9, None)
 
+            # L2-normalize each vector to unit length (||v||_2 = 1) so cosine similarity
+            # between any two embeddings reduces to a fast dot product (q . c).
             norms = np.linalg.norm(pooled, axis=1, keepdims=True)
             pooled = pooled / np.clip(norms, 1e-12, None)
             embs.append(pooled.astype(np.float32))
@@ -101,8 +112,10 @@ def eval_model(
     corpus: list[str],
     corpus_index: dict[str, int],
 ) -> dict[str, float]:
+    """Compute Recall@{1,5,10}, MRR@10, and single-query CPU latency percentiles."""
     corpus_embs = embedder.encode(corpus, batch_size=64)
 
+    # Encode queries one-by-one (batch_size=1) to measure realistic interactive CLI latency
     latencies_ms: list[float] = []
     query_embs_list: list[np.ndarray] = []
     for q in queries:
@@ -112,14 +125,16 @@ def eval_model(
         query_embs_list.append(qe[0])
     query_embs = np.vstack(query_embs_list)
 
+    # Because both matrices are L2-normalized, matrix multiply gives all Q x C cosine similarities
     sims = query_embs @ corpus_embs.T  # (Q, C)
 
     r1 = r5 = r10 = 0
-    mrr10 = 0.0
+    mrr10 = 0.0  # Mean Reciprocal Rank: average of 1/rank when ground-truth is in top 10
     for i, pos in enumerate(positives):
         target_idx = corpus_index[pos]
+        # Sort corpus indices from highest cosine similarity to lowest
         ranked = np.argsort(-sims[i])
-        rank_pos = int(np.where(ranked == target_idx)[0][0]) + 1
+        rank_pos = int(np.where(ranked == target_idx)[0][0]) + 1  # 1-indexed rank
         if rank_pos <= 1:
             r1 += 1
         if rank_pos <= 5:
@@ -141,6 +156,7 @@ def eval_model(
 
 
 def main() -> None:
+    """Evaluate all discovered ONNX precisions and persist metrics to `eval_results.json`."""
     parser = argparse.ArgumentParser(description="Benchmark ONNX models on test.jsonl.")
     parser.add_argument("--onnx-dir", type=Path, default=Path("models/bge-micro-v2-onnx"))
     parser.add_argument("--data-dir", type=Path, default=Path("data/pairs"))

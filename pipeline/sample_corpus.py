@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class IntentCommand:
+    """Natural-language descriptions paired with a canonical bash command."""
+
     intents: tuple[str, ...]
     command: str
 
@@ -215,6 +217,7 @@ def generate_corpus(seed: int = 42, repeat_sessions: int = 6) -> tuple[list[list
     rng = random.Random(seed)
     sessions: list[list[str]] = []
 
+    # Shuffle session order across repeats while preserving intra-session command transitions
     for _ in range(repeat_sessions):
         shuffled = list(WORKFLOW_SESSIONS)
         rng.shuffle(shuffled)

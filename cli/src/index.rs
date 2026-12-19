@@ -1,3 +1,5 @@
+//! Binary flat-vector index (`BSHIDX01`) with `memmap2` loading and AVX2+FMA dot products.
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
@@ -6,9 +8,12 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 
+/// On-disk magic header identifying the `BSHIDX01` binary index format.
 const MAGIC: &[u8; 8] = b"BSHIDX01";
+/// Fixed 64-byte header keeps the float vector slab 64-byte aligned for SIMD loads.
 const HEADER_SIZE: usize = 64;
 
+/// Per-command metadata stored after the contiguous embedding slab.
 #[derive(Debug, Clone)]
 pub struct IndexMeta {
     pub command: String,
@@ -16,6 +21,7 @@ pub struct IndexMeta {
     pub last_seen: u64,
 }
 
+/// In-memory flat row-major embedding index (`entries.len() * dim` normalized `f32`s).
 pub struct VectorIndex {
     pub dim: usize,
     pub vectors: Vec<f32>, // flat row-major: entries.len() * dim
@@ -38,29 +44,36 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+/// Compute `dot(a, b)` using 256-bit AVX2+FMA registers (8 `f32` multiply-adds per cycle).
 unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
 
     let n = a.len().min(b.len());
     let mut i = 0usize;
+    // 8 independent accumulator lanes: [s0, s1, s2, s3, s4, s5, s6, s7]
     let mut acc = _mm256_setzero_ps();
 
     while i + 8 <= n {
         let va = _mm256_loadu_ps(a.as_ptr().add(i));
         let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+        // Fused multiply-add: acc = va * vb + acc (single rounding, 8 floats wide)
         acc = _mm256_fmadd_ps(va, vb, acc);
         i += 8;
     }
 
-    // Horizontal sum of 8 floats in `acc`
+    // Horizontal reduction of 8 lanes -> 1 scalar float:
+    // 1) Fold upper 128 bits [s4..s7] into lower 128 bits [s0..s3]
     let hi = _mm256_extractf128_ps(acc, 1);
     let lo = _mm256_castps256_ps128(acc);
     let sum128 = _mm_add_ps(lo, hi);
+    // 2) Pairwise fold [a, b, c, d] + [b, b, d, d] -> [a+b, ..., c+d, ...]
     let shuf = _mm_movehdup_ps(sum128);
     let sums = _mm_add_ps(sum128, shuf);
+    // 3) Fold lane 2 (c+d) into lane 0 (a+b) and extract final scalar
     let shuf2 = _mm_movehl_ps(sums, sums);
     let mut total = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
 
+    // Handle any tail elements when `dim` is not a multiple of 8
     while i < n {
         total += *a.get_unchecked(i) * *b.get_unchecked(i);
         i += 1;
@@ -68,6 +81,7 @@ unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
     total
 }
 
+/// 4-way unrolled scalar fallback for non-AVX2/FMA targets.
 #[inline]
 fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut sum0 = 0.0f32;
@@ -110,11 +124,13 @@ impl VectorIndex {
         self.entries.is_empty()
     }
 
+    /// Return the normalized `dim`-length embedding slice for command `idx`.
     pub fn vector_of(&self, idx: usize) -> &[f32] {
         let start = idx * self.dim;
         &self.vectors[start..start + self.dim]
     }
 
+    /// Append a command and its normalized embedding vector.
     pub fn push(&mut self, meta: IndexMeta, embedding: &[f32]) -> Result<()> {
         if embedding.len() != self.dim {
             bail!(
@@ -128,6 +144,7 @@ impl VectorIndex {
         Ok(())
     }
 
+    /// Build a command -> row-index map for fast incremental deduplication.
     pub fn command_lookup(&self) -> HashMap<String, usize> {
         self.entries
             .iter()
@@ -147,6 +164,7 @@ impl VectorIndex {
                 .with_context(|| format!("Failed to create index {}", tmp_path.display()))?;
             let mut w = BufWriter::new(file);
 
+            // Layout: [64B header][count * dim * f32 vectors][metadata records]
             let count = self.entries.len() as u32;
             let dim = self.dim as u32;
             let vectors_offset = HEADER_SIZE as u64;
@@ -174,6 +192,7 @@ impl VectorIndex {
             }
             w.flush()?;
         }
+        // Write to a sibling temp file then rename so readers never observe a half-written index
         fs::rename(&tmp_path, path)?;
         Ok(())
     }

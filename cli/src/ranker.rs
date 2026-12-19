@@ -1,3 +1,5 @@
+//! Hybrid scorer combining semantic cosine similarity, lexical/fuzzy match, and frecency.
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -5,6 +7,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::index::{dot_f32, VectorIndex};
 
+/// Ranked command suggestion with per-signal score breakdown for `--json` inspection.
 #[derive(Debug, Clone)]
 pub struct ScoredCandidate {
     pub command: String,
@@ -22,6 +25,8 @@ fn current_unix_ts() -> u64 {
         .unwrap_or(0)
 }
 
+/// Compute normalized `[0, 1]` frecency combining a 30-day exponential recency decay
+/// and logarithmic execution frequency.
 fn compute_frecency(freq: u32, last_seen: u64, now_ts: u64) -> f64 {
     let age_days = (now_ts.saturating_sub(last_seen) as f64 / 86_400.0).max(0.0);
     let recency = (-age_days / 30.0).exp();
@@ -29,6 +34,8 @@ fn compute_frecency(freq: u32, last_seen: u64, now_ts: u64) -> f64 {
     (0.65 * recency + 0.35 * freq_factor).clamp(0.0, 1.0)
 }
 
+/// Compute lexical match score in `[0, 1]`, prioritizing exact/prefix/substring matches
+/// over fuzzy subsequence matches so exact CLI flags rank reliably.
 fn compute_lexical(
     query: &str,
     query_lower: &str,
@@ -59,6 +66,8 @@ fn compute_lexical(
     0.0
 }
 
+/// Score and return the top-`k` commands matching `query`.
+/// Falls back to pure frecency when `query` is empty (e.g. initial `Ctrl+R` popup).
 pub fn rank_candidates(
     index: &VectorIndex,
     query: &str,
@@ -73,6 +82,7 @@ pub fn rank_candidates(
     let query_trimmed = query.trim();
     let query_lower = query_trimmed.to_lowercase();
 
+    // Reuse `utf32_buf` across all commands to avoid heap allocations inside the hot scoring loop
     let mut matcher = Matcher::new(Config::DEFAULT);
     let pattern = Pattern::parse(query_trimmed, CaseMatching::Ignore, Normalization::Smart);
     let mut utf32_buf = Vec::with_capacity(128);
@@ -93,6 +103,8 @@ pub fn rank_candidates(
             continue;
         }
 
+        // Blend semantic + lexical + frecency; clamp cosine because negative similarity
+        // provides no useful ordering signal here.
         let semantic = match query_vec {
             Some(qv) => (dot_f32(qv, index.vector_of(idx)) as f64).clamp(0.0, 1.0),
             None => 0.0,
@@ -106,6 +118,8 @@ pub fn rank_candidates(
             &mut utf32_buf,
         );
 
+        // Weighted blend: semantic captures intent/synonyms, lexical pins exact flags/prefixes,
+        // and frecency breaks ties toward commands you run often and recently.
         let score = if query_vec.is_some() {
             0.55 * semantic + 0.35 * lexical + 0.10 * frecency
         } else {

@@ -1,3 +1,5 @@
+//! Parser and normalizer for `~/.bash_history` files.
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -6,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+/// Aggregated metadata for a unique shell command parsed from history.
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub command: String,
@@ -20,11 +23,13 @@ fn current_unix_ts() -> u64 {
         .unwrap_or(0)
 }
 
+/// Return true for bash `HISTTIMEFORMAT` epoch lines such as `#1700000123`.
 fn is_timestamp_line(line: &str) -> bool {
     let bytes = line.as_bytes();
     bytes.len() > 1 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_digit())
 }
 
+/// Collapse runs of whitespace and filter empty, comment, or oversized lines.
 pub fn normalize_command(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || is_timestamp_line(trimmed) || trimmed.starts_with('#') {
@@ -68,6 +73,8 @@ pub fn parse_history_file(path: &Path) -> Result<Vec<HistoryEntry>> {
         };
 
         synthetic_seq += 1;
+        // When `.bash_history` lacks `#epoch` lines, synthesize monotonic timestamps
+        // preserving file order so recent commands rank above older ones.
         let ts = pending_ts.take().unwrap_or_else(|| {
             fallback_ts.saturating_sub(1_000_000).saturating_add(synthetic_seq)
         });

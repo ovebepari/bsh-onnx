@@ -1,3 +1,5 @@
+//! Bash readline/PROMPT_COMMAND integration and interactive `/dev/tty` picker.
+
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 
@@ -14,6 +16,7 @@ use crate::embedder::OnnxEmbedder;
 use crate::index::VectorIndex;
 use crate::ranker::rank_candidates;
 
+/// Emit bash snippet binding `PROMPT_COMMAND` recording and `Ctrl+R` interactive search.
 pub fn bash_init_script(bin_path: &str) -> String {
     format!(
         r#"# Add to ~/.bashrc via: eval "$({bin} init bash)"
@@ -47,6 +50,7 @@ bind -x '"\C-r": "__bsh_history_widget"'
     )
 }
 
+/// RAII guard restoring terminal raw mode and alternate screen even on early error/exit.
 struct TtyGuard {
     tty: BufWriter<std::fs::File>,
 }
@@ -76,11 +80,14 @@ pub fn interactive_pick(
     initial_query: &str,
     top_k: usize,
 ) -> Result<Option<String>> {
+    // Open `/dev/tty` directly so interactive UI drawing never pollutes stdout
+    // (bash captures stdout via `selected="$(bsh suggest --interactive ...)"`).
     let mut guard = TtyGuard::open()?;
     let mut query = initial_query.to_string();
     let mut cursor_idx: usize = 0;
 
     loop {
+        // Empty query skips ONNX inference and ranks purely by frecency
         let q_vec = if query.trim().is_empty() {
             None
         } else {
@@ -183,6 +190,7 @@ pub fn interactive_pick(
     }
 }
 
+/// Format ranked candidates to stdout as plain tab-separated lines or JSON.
 pub fn print_plain_or_json(
     candidates: &[crate::ranker::ScoredCandidate],
     as_json: bool,

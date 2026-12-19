@@ -27,6 +27,7 @@ def detect_pooling_mode(model_dir: Path) -> str:
 
 
 def sanitize_slug(name: str) -> str:
+    """Normalize a model name/HF repo ID into a clean filename slug."""
     slug = name.strip().split("/")[-1].lower()
     slug = re.sub(r"[^a-z0-9._-]+", "-", slug).strip("-")
     if slug.endswith("-bash"):
@@ -35,9 +36,17 @@ def sanitize_slug(name: str) -> str:
 
 
 def export_fp32_onnx(model_dir: str, onnx_dir: Path, fp32_filename: str) -> Path:
+    """Trace the transformer to FP32 ONNX via Optimum and rename to `fp32_filename`.
+
+    Optimum exports the core Transformer (`input_ids`, `attention_mask`, `token_type_ids`
+    -> `last_hidden_state` of shape (B, L, 384)). Mean/CLS pooling and L2 normalization
+    are performed consistently in both `evaluate.py` and Rust's `embedder.rs`.
+    """
     onnx_dir.mkdir(parents=True, exist_ok=True)
+    # export=True runs torch.onnx tracing on the saved SentenceTransformer weights
     ort_model = ORTModelForFeatureExtraction.from_pretrained(model_dir, export=True)
     ort_model.save_pretrained(onnx_dir)
+    # Save WordPiece vocab + tokenizer.json so Rust `tokenizers` crate matches Python exactly
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
     tokenizer.save_pretrained(onnx_dir)
 
@@ -52,10 +61,16 @@ def export_fp32_onnx(model_dir: str, onnx_dir: Path, fp32_filename: str) -> Path
 
 
 def quantize_int8(fp32_path: Path, int8_path: Path) -> Path:
+    """Apply dynamic INT8 weight quantization (QUInt8) for fast x86/ARM CPU inference.
+
+    Weights are converted statically from float32 (4 bytes) to uint8 (1 byte) + scale/zero-point,
+    while activations are quantized dynamically at runtime for integer MatMul/VNNI instructions.
+    """
     quantize_dynamic(
         model_input=str(fp32_path),
         model_output=str(int8_path),
         weight_type=QuantType.QUInt8,
+        # Force FLOAT tensor type fallback when shape inference lacks explicit types
         extra_options={"DefaultTensorType": 1},  # onnx.TensorProto.FLOAT
     )
     return int8_path
@@ -90,6 +105,9 @@ def try_quantize_int4(fp32_path: Path, int4_path: Path) -> Path | None:
 
     try:
         model = onnx.load(str(fp32_path))
+        # Pack weights into 4-bit blocks (block_size=32 shares one scale factor per 32 weights).
+        # Include Gather alongside MatMul because ~68.5% of bge-micro-v2 params (11.9M / 17.4M)
+        # reside in the WordPiece token embedding table rather than MatMul weights.
         config = config_cls(
             block_size=32,
             is_symmetric=True,
@@ -106,6 +124,7 @@ def try_quantize_int4(fp32_path: Path, int4_path: Path) -> Path | None:
 
 
 def main() -> None:
+    """Export FP32, INT8, and optional INT4 ONNX artifacts and write `bsh_model_meta.json`."""
     parser = argparse.ArgumentParser(description="Export & quantize bge-micro-v2 to ONNX.")
     parser.add_argument(
         "--model-dir",

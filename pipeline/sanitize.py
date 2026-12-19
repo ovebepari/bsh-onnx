@@ -10,9 +10,12 @@ from collections import Counter
 from pathlib import Path
 from typing import Iterable
 
+# Match bash HISTTIMEFORMAT epoch headers (e.g. "#1700000123")
 TIMESTAMP_RE = re.compile(r"^#\d+$")
 PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE)
 
+# Run specific token-prefix scrubbers before generic env/flag rules so known formats
+# keep semantic placeholders (<TOKEN>, <KEY>, <JWT>).
 KNOWN_TOKEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "<TOKEN>"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<TOKEN>"),
@@ -30,6 +33,7 @@ URL_CRED_RE = re.compile(
     r"([^:\s/@]+):([^@\s]+)@"
 )
 
+# Negative lookahead (?![<]) avoids overwriting placeholders already produced above.
 ENV_SECRET_RE = re.compile(
     r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|AUTH_KEY|"
     r"PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|CLIENT_SECRET|DB_PASS|HF_TOKEN|"
@@ -41,6 +45,7 @@ FLAG_SECRET_RE = re.compile(
     r"client-secret|access-token|auth-token))(=|\s+)(\"[^\"]*\"|'[^']*'|(?![<])[^\s;|&]+)"
 )
 
+# Restrict short `-p` redaction to password-accepting tools so `mkdir -p` stays intact.
 TOOL_SHORT_PASS_RE = re.compile(
     r"\b((?:mysql|mysqldump|mariadb|sshpass)\b[^\n;|&]*?\s-p)(?:\"[^\"]*\"|'[^']*'|\S+)"
 )
@@ -95,6 +100,7 @@ def _is_high_entropy_secret(token: str) -> bool:
     lower = token.lower()
     if any(lower.startswith(prefix) for prefix in SAFE_LONG_PREFIXES):
         return False
+    # Skip already-redacted placeholders and normal snake_case / kebab-case identifiers
     if token.startswith("<") and token.endswith(">"):
         return False
     if "_" in token and token.islower():
@@ -102,6 +108,7 @@ def _is_high_entropy_secret(token: str) -> bool:
     if "-" in token and token.islower() and not any(ch.isdigit() for ch in token):
         return False
 
+    # Require at least 3 character classes (upper/lower/digit) + high Shannon entropy
     has_upper = any(c.isupper() for c in token)
     has_lower = any(c.islower() for c in token)
     has_digit = any(c.isdigit() for c in token)
@@ -123,7 +130,7 @@ def sanitize_command(raw_line: str) -> str | None:
     # Normalize internal runs of spaces/tabs
     line = re.sub(r"[ \t]+", " ", line)
 
-    # URL credentials
+    # Order matters: scrub URL creds -> known token prefixes -> env/flags -> network/PII -> entropy
     line = URL_CRED_RE.sub(r"\1<USER>:<SECRET>@", line)
 
     # Known secret prefixes & auth headers
@@ -194,6 +201,7 @@ def sanitize_files(
 
 
 def main() -> None:
+    """CLI entrypoint for sanitizing one or more history files into a clean corpus."""
     parser = argparse.ArgumentParser(description="Sanitize .bash_history files.")
     parser.add_argument(
         "--input",

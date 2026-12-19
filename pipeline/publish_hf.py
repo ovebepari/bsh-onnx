@@ -49,6 +49,7 @@ eval "$(bsh init bash)"
 
 
 def format_bench_table(eval_json: Path) -> str:
+    """Format `eval_results.json` into a Markdown benchmark table for the Model Card."""
     if not eval_json.exists():
         return "_Run `python -m pipeline.evaluate` to populate metrics._"
     data = json.loads(eval_json.read_text(encoding="utf-8"))
@@ -65,6 +66,7 @@ def format_bench_table(eval_json: Path) -> str:
 
 
 def main() -> None:
+    """Generate the HF Model Card and optionally push ONNX + PyTorch weights to the Hub."""
     parser = argparse.ArgumentParser(description="Generate HF Model Card and optionally push to Hub.")
     parser.add_argument("--repo-id", type=str, required=True, help="e.g. username/bge-micro-v2-bash")
     parser.add_argument("--onnx-dir", type=Path, default=Path("models/bge-micro-v2-onnx"))
@@ -91,6 +93,7 @@ def main() -> None:
         path_in_repo="onnx",
     )
     if args.pt_dir.exists():
+        # Exclude intermediate trainer checkpoints so only final weights are uploaded
         api.upload_folder(
             repo_id=args.repo_id,
             repo_type="model",

@@ -1,3 +1,5 @@
+//! `bsh` CLI entrypoint: history indexing, semantic command suggestion, shell init, and benchmarks.
+
 mod embedder;
 mod history;
 mod index;
@@ -101,6 +103,7 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
+/// Incrementally index `.bash_history`, embedding only commands absent from `index.bin`.
 fn cmd_index(
     history_path: Option<&Path>,
     index_path: Option<&Path>,
@@ -144,6 +147,7 @@ fn cmd_index(
         }
     }
 
+    // Only encode commands not already present in the existing index
     let new_count = new_entries.len();
     for chunk in new_entries.chunks(64) {
         let texts: Vec<&str> = chunk.iter().map(|e| e.command.as_str()).collect();
@@ -173,6 +177,7 @@ fn cmd_index(
     Ok(())
 }
 
+/// Update frequency/timestamp or embed a single newly executed command (`PROMPT_COMMAND` hook).
 fn cmd_record(
     raw_cmd: &str,
     index_path: Option<&Path>,
@@ -216,6 +221,7 @@ fn cmd_record(
     Ok(())
 }
 
+/// Measure single-query ONNX embedding p50 latency and flat SIMD vector scan speed.
 fn cmd_bench(count: usize, model_dir: Option<&Path>, onnx_file: Option<&str>) -> Result<()> {
     let mut embedder = OnnxEmbedder::load(model_dir, onnx_file)?;
     let dim = embedder.dim();

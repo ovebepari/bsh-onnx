@@ -15,6 +15,8 @@ from pipeline.sanitize import sanitize_files
 
 @dataclass(frozen=True)
 class PairRecord:
+    """Training/evaluation contrastive pair linking a query anchor to a target command."""
+
     anchor: str
     positive: str
     pair_type: str  # "prefix", "next_cmd", "intent"
@@ -34,6 +36,7 @@ def generate_prefix_pairs(command: str, max_prefixes_per_cmd: int = 3) -> list[P
             if len(prefix) >= 3 and prefix != command:
                 pairs.append(PairRecord(anchor=prefix, positive=command, pair_type="prefix"))
     elif len(command) >= 6:
+        # Single-token commands (e.g. "systemctl") fall back to a mid-word prefix
         mid = max(3, len(command) // 2)
         pairs.append(PairRecord(anchor=command[:mid], positive=command, pair_type="prefix"))
     return pairs
@@ -49,15 +52,18 @@ def generate_session_pairs(
 
     for session in sessions:
         for i, cmd in enumerate(session):
+            # 1) Prefix pairs teach partial typing completion ("git add" -> "git add -p")
             if cmd not in seen_commands:
                 seen_commands.add(cmd)
                 records.extend(generate_prefix_pairs(cmd))
+            # 2) Workflow transition pairs teach sequential shell habits ("git add" -> "git commit")
             if i + 1 < len(session):
                 nxt = session[i + 1]
                 if cmd != nxt:
                     records.append(PairRecord(anchor=cmd, positive=nxt, pair_type="next_cmd"))
 
     if intents:
+        # 3) Natural-language intent pairs bridge English descriptions to Linux flags/tools
         for item in intents:
             for intent in item.intents:
                 records.append(PairRecord(anchor=intent, positive=item.command, pair_type="intent"))
@@ -82,7 +88,13 @@ def split_pairs(
     test_ratio: float = 0.15,
     seed: int = 42,
 ) -> tuple[list[PairRecord], list[PairRecord], list[PairRecord]]:
-    """Split pairs with group-by-positive stratification so held-out targets don't leak."""
+    """Split pairs with group-by-positive stratification so held-out targets don't leak.
+
+    All pairs sharing the same `positive` target command stay in the same split so
+    validation and test Recall@K measure generalization to unseen commands.
+    """
+    # Group all pairs by their `positive` target command before splitting so test queries
+    # evaluate retrieval against truly held-out commands never seen during training.
     rng = random.Random(seed)
     by_positive: dict[str, list[PairRecord]] = {}
     for p in pairs:
@@ -114,6 +126,7 @@ def split_pairs(
 
 
 def write_jsonl(path: Path, records: list[PairRecord]) -> None:
+    """Write pair records as UTF-8 JSON Lines."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
         for rec in records:
@@ -131,6 +144,7 @@ def write_jsonl(path: Path, records: list[PairRecord]) -> None:
 
 
 def main() -> None:
+    """CLI entrypoint to sanitize history inputs and emit train/val/test JSONL splits."""
     parser = argparse.ArgumentParser(description="Build train/val/test pairs from bash history or synthetic corpus.")
     parser.add_argument(
         "--history",
