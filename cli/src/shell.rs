@@ -22,10 +22,12 @@ pub fn bash_init_script(bin_path: &str) -> String {
         r#"# Add to ~/.bashrc via: eval "$({bin} init bash)"
 __bsh_record_last() {{
     local last_cmd
-    last_cmd="$(history 1 | sed -E 's/^[[:space:]]*[0-9]+[[:space:]]+//')"
+    last_cmd="$(HISTTIMEFORMAT="" history 1 | sed -E 's/^[[:space:]]*[0-9]+[[:space:]]+//')"
     if [[ -n "$last_cmd" && "$last_cmd" != "$__BSH_LAST_RECORDED" ]]; then
         __BSH_LAST_RECORDED="$last_cmd"
-        "{bin}" record "$last_cmd" >/dev/null 2>&1 &
+        # Subshell-background (`( ... & )`) detaches from bash's job table so
+        # interactive shells don't print `[1] <pid>` / `[1]+ Done` notifications.
+        ( "{bin}" record "$last_cmd" >/dev/null 2>&1 & )
     fi
 }}
 

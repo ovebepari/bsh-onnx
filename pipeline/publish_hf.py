@@ -1,38 +1,62 @@
 #!/usr/bin/env python3
-"""Prepare and optionally upload the quantized model + Model Card to Hugging Face Hub."""
+"""Assemble a self-contained Hugging Face release folder and optionally upload it."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 from pathlib import Path
 
 from huggingface_hub import HfApi
 
 
+HF_GITATTRIBUTES = """*.7z filter=lfs diff=lfs merge=lfs -text
+*.bin filter=lfs diff=lfs merge=lfs -text
+*.onnx filter=lfs diff=lfs merge=lfs -text
+*.ot filter=lfs diff=lfs merge=lfs -text
+*.pt filter=lfs diff=lfs merge=lfs -text
+*.pth filter=lfs diff=lfs merge=lfs -text
+*.safetensors filter=lfs diff=lfs merge=lfs -text
+"""
+
 MODEL_CARD_TEMPLATE = """---
 language:
 - en
 license: mit
+library_name: sentence-transformers
+pipeline_tag: feature-extraction
 tags:
 - bash
+- shell
 - cli
 - sentence-transformers
 - onnx
 - int8
-- feature-extraction
+- int4
+- retrieval
 base_model: TaylorAI/bge-micro-v2
 ---
 
 # {repo_id}
 
-Fine-tuned `TaylorAI/bge-micro-v2` for fast CPU-only semantic bash command retrieval, exported to FP32 and INT8 (and optional INT4) ONNX for use with the `bsh` Rust CLI.
+Fine-tuned [`TaylorAI/bge-micro-v2`](https://huggingface.co/TaylorAI/bge-micro-v2) (384-dim, mean pooling) for fast CPU-only semantic bash history retrieval, exported to FP32, INT8, and INT4 ONNX for the [`bsh`](https://github.com/ovebepari/bash-model) Rust CLI.
 
 ## Model & Sanitization
 
-- **Base Model:** `TaylorAI/bge-micro-v2`
+- **Base Model:** `TaylorAI/bge-micro-v2` (3-layer BERT, 12 heads, 384-dim, 17.39M params)
 - **Training Objective:** `MultipleNegativesRankingLoss` over sanitized `(command_prefix, full_command)`, `(previous_command, next_command)`, and `(intent, command)` pairs.
-- **Sanitization:** Timestamps, comments, PEM private keys, API keys/JWTs/tokens, credentials in URLs/flags/env vars, private IPv4 ranges, internal hostnames, and local usernames were scrubbed prior to training.
+- **Sanitization:** Bash `#epoch` timestamps, comments, PEM private keys, API keys/JWTs/tokens, URL/flag/env credentials, private IPv4 ranges, internal hostnames, local usernames, and high-entropy tokens were scrubbed prior to training.
+
+## Included Artifacts
+
+- Root: PyTorch / SafeTensors checkpoint (`model.safetensors`, `tokenizer.json`, `config.json`, `1_Pooling/config.json`)
+- `onnx/`:
+  - `bsh-bge-micro-v2-int8.onnx` (default in `bsh`, ~16.6 MB)
+  - `bsh-bge-micro-v2-int4.onnx` (4-bit `MatMul` + `Gather` weight-only, ~10.4 MB)
+  - `bsh-bge-micro-v2-fp32.onnx` (~65.8 MB)
+  - `bsh_model_meta.json`, `eval_results.json`, `tokenizer.json`, `config.json`
+- `data/`: Sanitized `train.jsonl`, `val.jsonl`, `test.jsonl`, and `commands.txt`
 
 ## Benchmarks (CPU)
 
@@ -41,8 +65,13 @@ Fine-tuned `TaylorAI/bge-micro-v2` for fast CPU-only semantic bash command retri
 ## Usage with `bsh` CLI
 
 ```bash
-bsh index --model-dir ./models/bge-micro-v2-onnx
-bsh suggest "find large files" --model-dir ./models/bge-micro-v2-onnx
+# Download the ONNX folder into bsh's default XDG model directory
+hf download {repo_id} --include "onnx/*" --local-dir ~/.local/share/bsh/tmp
+mkdir -p ~/.local/share/bsh/model && mv ~/.local/share/bsh/tmp/onnx/* ~/.local/share/bsh/model/
+
+# Index ~/.bash_history and search
+bsh index
+bsh suggest "find large files"
 eval "$(bsh init bash)"
 ```
 """
@@ -65,46 +94,89 @@ def format_bench_table(eval_json: Path) -> str:
     return "\n".join(lines)
 
 
+def stage_release_dir(
+    release_dir: Path,
+    pt_dir: Path,
+    onnx_dir: Path,
+    data_dir: Path | None,
+    readme_text: str,
+) -> None:
+    """Populate a clean, self-contained release folder ready for `hf upload` or `git push`."""
+    if release_dir.exists():
+        shutil.rmtree(release_dir)
+    release_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) Copy PyTorch/SafeTensors files while skipping intermediate checkpoints and auto README
+    if pt_dir.exists():
+        for item in pt_dir.iterdir():
+            if item.name in {"checkpoints", "README.md"}:
+                continue
+            dst = release_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst)
+            else:
+                shutil.copy2(item, dst)
+
+    # 2) Copy exported FP32/INT8/INT4 ONNX artifacts under `onnx/`
+    if onnx_dir.exists():
+        shutil.copytree(
+            onnx_dir,
+            release_dir / "onnx",
+            ignore=shutil.ignore_patterns("README.md"),
+        )
+
+    # 3) Copy sanitized dataset splits under `data/` if requested
+    if data_dir and data_dir.exists():
+        shutil.copytree(data_dir, release_dir / "data")
+
+    # 4) Write HF Model Card and LFS .gitattributes
+    (release_dir / "README.md").write_text(readme_text, encoding="utf-8")
+    (release_dir / ".gitattributes").write_text(HF_GITATTRIBUTES, encoding="utf-8")
+
+
 def main() -> None:
-    """Generate the HF Model Card and optionally push ONNX + PyTorch weights to the Hub."""
-    parser = argparse.ArgumentParser(description="Generate HF Model Card and optionally push to Hub.")
+    """Stage all release artifacts into `release_dir` and optionally push to Hugging Face Hub."""
+    parser = argparse.ArgumentParser(description="Stage HF release folder and optionally push to Hub.")
     parser.add_argument("--repo-id", type=str, required=True, help="e.g. username/bge-micro-v2-bash")
     parser.add_argument("--onnx-dir", type=Path, default=Path("models/bge-micro-v2-onnx"))
     parser.add_argument("--pt-dir", type=Path, default=Path("models/bge-micro-v2-bash"))
+    parser.add_argument("--data-dir", type=Path, default=Path("data/pairs"))
+    parser.add_argument(
+        "--release-dir",
+        type=Path,
+        default=Path("models/bge-micro-v2-bash-release"),
+        help="Self-contained folder containing PyTorch weights, onnx/, data/, and README.md.",
+    )
+    parser.add_argument("--skip-data", action="store_true", help="Exclude sanitized dataset files.")
+    parser.add_argument("--private", action="store_true", help="Create the Hugging Face repo as private.")
     parser.add_argument("--push", action="store_true", help="Actually create/upload to Hugging Face Hub.")
     args = parser.parse_args()
 
     bench_table = format_bench_table(args.onnx_dir / "eval_results.json")
     readme_text = MODEL_CARD_TEMPLATE.format(repo_id=args.repo_id, bench_table=bench_table)
-    readme_path = args.onnx_dir / "README.md"
-    readme_path.write_text(readme_text, encoding="utf-8")
-    print(f"Wrote Model Card -> {readme_path}")
+
+    stage_release_dir(
+        release_dir=args.release_dir,
+        pt_dir=args.pt_dir,
+        onnx_dir=args.onnx_dir,
+        data_dir=None if args.skip_data else args.data_dir,
+        readme_text=readme_text,
+    )
+    print(f"Staged complete HF release folder -> {args.release_dir}")
 
     if not args.push:
-        print("Dry run complete. Re-run with --push after `huggingface-cli login` to upload.")
+        print(
+            "Dry run complete. Upload with:\n"
+            f"  cd {args.release_dir} && ../../.venv/bin/hf upload {args.repo_id} . ."
+        )
         return
 
     api = HfApi()
-    api.create_repo(repo_id=args.repo_id, repo_type="model", exist_ok=True)
+    api.create_repo(repo_id=args.repo_id, repo_type="model", private=args.private, exist_ok=True)
     api.upload_folder(
         repo_id=args.repo_id,
         repo_type="model",
-        folder_path=str(args.onnx_dir),
-        path_in_repo="onnx",
-    )
-    if args.pt_dir.exists():
-        # Exclude intermediate trainer checkpoints so only final weights are uploaded
-        api.upload_folder(
-            repo_id=args.repo_id,
-            repo_type="model",
-            folder_path=str(args.pt_dir),
-            ignore_patterns=["checkpoints/*"],
-        )
-    api.upload_file(
-        path_or_fileobj=str(readme_path),
-        path_in_repo="README.md",
-        repo_id=args.repo_id,
-        repo_type="model",
+        folder_path=str(args.release_dir),
     )
     print(f"Uploaded model artifacts to https://huggingface.co/{args.repo_id}")
 
