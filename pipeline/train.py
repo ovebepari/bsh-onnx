@@ -21,7 +21,18 @@ DEFAULT_MODEL = "TaylorAI/bge-micro-v2"
 
 
 def load_jsonl_pairs(path: Path) -> list[dict[str, str]]:
-    """Load `(anchor, positive)` dicts expected by MultipleNegativesRankingLoss."""
+    """Load `(anchor, positive)` dicts expected by MultipleNegativesRankingLoss.
+
+    Reads JSONL files written by `build_pairs.py` (`train.jsonl` / `val.jsonl`),
+    covering three pair types:
+      - prefix   : {"anchor": "docker compose logs", "positive": "docker compose logs -f web", "pair_type": "prefix"}
+      - next_cmd : {"anchor": "cargo check --all-targets", "positive": "cargo clippy -- -D warnings", "pair_type": "next_cmd"}
+      - intent   : {"anchor": "run pytest verbosely", "positive": "pytest -v --tb=short", "pair_type": "intent"}
+      - intent   : {"anchor": "check dns records for domain", "positive": "dig +short example.com A", "pair_type": "intent"}
+
+    Only `"anchor"` and `"positive"` are kept (`"pair_type"` is metadata and is dropped
+    because `SentenceTransformerTrainer` + MNRL expect a 2-column `(anchor, positive)` dataset).
+    """
     rows: list[dict[str, str]] = []
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -90,6 +101,9 @@ def main() -> None:
     parser.add_argument("--max-seq-length", type=int, default=128)
     args = parser.parse_args()
 
+    # Load train/val `(anchor, positive)` pairs plus the full deduplicated command list
+    # (`commands.txt`, one sanitized command per line, e.g. `cargo test --release`, `df -hT`)
+    # used as the retrieval candidate pool during end-of-epoch validation.
     train_rows = load_jsonl_pairs(args.data_dir / "train.jsonl")
     val_rows = load_jsonl_pairs(args.data_dir / "val.jsonl")
     commands_path = args.data_dir / "commands.txt"
