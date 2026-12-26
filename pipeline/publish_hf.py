@@ -40,7 +40,7 @@ base_model: TaylorAI/bge-micro-v2
 
 # {repo_id}
 
-Fine-tuned [`TaylorAI/bge-micro-v2`](https://huggingface.co/TaylorAI/bge-micro-v2) (384-dim, mean pooling) for fast CPU-only semantic bash history retrieval, exported to FP32, INT8, and INT4 ONNX for the [`bsh`](https://github.com/ovebepari/bash-model) Rust CLI.
+Fine-tuned [`TaylorAI/bge-micro-v2`](https://huggingface.co/TaylorAI/bge-micro-v2) (384-dim, mean pooling) for fast CPU-only semantic bash history retrieval, exported to FP32, INT8, and INT4 ONNX for the [`bsh`](https://github.com/ovebepari/bsh-onnx) Rust CLI.
 
 ## Model & Sanitization
 
@@ -62,18 +62,54 @@ Fine-tuned [`TaylorAI/bge-micro-v2`](https://huggingface.co/TaylorAI/bge-micro-v
 
 {bench_table}
 
-## Usage with `bsh` CLI
+## Install & Usage with `bsh` CLI
+
+### 1. Build `bsh` and Download the Quantized Model
 
 ```bash
-# Download the ONNX folder into bsh's default XDG model directory
-hf download {repo_id} --include "onnx/*" --local-dir ~/.local/share/bsh/tmp
-mkdir -p ~/.local/share/bsh/model && mv ~/.local/share/bsh/tmp/onnx/* ~/.local/share/bsh/model/
+git clone https://github.com/ovebepari/bsh-onnx.git
+cd bsh-onnx/cli && cargo build --release
 
-# Index ~/.bash_history and search
+# Install binary onto PATH (optional)
+mkdir -p ~/.local/bin
+cp target/release/bsh ~/.local/bin/bsh
+
+# Download the quantized ONNX folder into bsh's default XDG model directory
+hf download {repo_id} --include "onnx/*" --local-dir ~/.local/share/bsh/tmp
+mkdir -p ~/.local/share/bsh/model
+mv ~/.local/share/bsh/tmp/onnx/* ~/.local/share/bsh/model/
+rm -rf ~/.local/share/bsh/tmp
+
+# Build your local vector index (~/.local/share/bsh/index.bin) from ~/.bash_history
 bsh index
-bsh suggest "find large files"
-eval "$(bsh init bash)"
 ```
+
+### 2. Install in `~/.bashrc`
+
+Add one of the following lines to `~/.bashrc` (and run `source ~/.bashrc` to apply immediately):
+
+```bash
+# If ~/.local/bin is in your PATH:
+eval "$(bsh init bash)"
+
+# Or using the full absolute path to the binary (no PATH edit required):
+# eval "$(/path/to/bsh-onnx/cli/target/release/bsh init bash)"
+```
+
+`bsh init bash` sets up two things:
+- **`PROMPT_COMMAND` (`__bsh_record_last`)**: automatically embeds newly executed commands in the background (detached so bash never prints `[1]+ Done` job messages).
+- **`Ctrl+R` (`__bsh_history_widget`)**: binds `Ctrl+R` to `bsh suggest --interactive`.
+
+### 3. Use with `Ctrl+R`
+
+- **Search from scratch:** Press `Ctrl+R` on an empty prompt and type either an English intent (e.g., `find large files`, `open tcp sockets`, `soft reset commit`) or a command prefix (`docker compose`).
+- **Pre-fill from prompt:** Type a partial query on your bash prompt without pressing Enter, then press `Ctrl+R`—`$READLINE_LINE` pre-populates the `bsh>` search bar.
+- **Navigate & select:** Use `Up`/`Down` (or `Ctrl+P`/`Ctrl+N`) to highlight a suggestion, press `Enter` to place it onto your bash prompt, or `Esc`/`Ctrl+C` to cancel.
+- **CLI mode:** You can also query directly without the TUI:
+  ```bash
+  bsh suggest "find large files" -k 5
+  bsh suggest "find large files" -k 5 --onnx-file bsh-bge-micro-v2-int4.onnx
+  ```
 """
 
 

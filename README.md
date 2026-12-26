@@ -23,7 +23,7 @@ The exported and quantized ONNX models are already generated in `models/bge-micr
 
 ## Measured CPU Benchmarks
 
-Evaluated on `Intel Core i5-1135G7` (`data/pairs/test.jsonl`, 94 held-out queries over 198 commands; persisted in `models/bge-micro-v2-onnx/eval_results.json`):
+Evaluated on an `Intel Core i5 (2.4 GHz x86_64 CPU)` (`data/pairs/test.jsonl`, 94 held-out queries over 198 commands; persisted in `models/bge-micro-v2-onnx/eval_results.json`):
 
 | Variant | File | Size | Recall@1 | Recall@5 | Recall@10 | MRR@10 | p50 Latency |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -108,6 +108,9 @@ python3 -m venv .venv
 ## 3. Hugging Face Release
 
 ```bash
-huggingface-cli login
-.venv/bin/python -m pipeline.publish_hf --repo-id <your-user>/bge-micro-v2-bash --push
+# Dry run (stages models/bge-micro-v2-bash-release/ without uploading)
+./scripts/hf_upload.sh ovebepari/bge-micro-v2-bash --dry-run
+
+# Authenticate (if needed), create repo, and upload
+./scripts/hf_upload.sh ovebepari/bge-micro-v2-bash
 ```
